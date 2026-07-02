@@ -16,38 +16,58 @@
 static const char* progname;
 
 static char *getDefaultTableID(char *defaultTableID, size_t maxLen, unsigned int tablePosition) {
-    snprintf(defaultTableID, PSV_TABLE_ID_MAX, "table%d", tablePosition);
+    snprintf(defaultTableID, maxLen, "table%d", tablePosition);
     return defaultTableID;
 }
 
-static void parse_table_to_json_from_stream(FILE* input_stream, FILE* output_stream, unsigned int *tallyCount, int pos_selector, char *id_selector, bool compact_mode) {
+// Shared by both table-selection loops below: true if the given table is the
+// one requested by -t/--table (pos_selector) or -i/--id (id_selector), or if
+// neither selector is active (full dump mode).
+static bool table_matches_selector(const PsvTable *table, unsigned int tally, int pos_selector, const char *id_selector) {
+    if ((pos_selector > 0) && (pos_selector != (int) tally))
+        return false;
+    if ((id_selector != NULL) && (strcmp(table->id, id_selector) != 0))
+        return false;
+    return true;
+}
+
+// Prints one JSON line to output_stream for the given cJSON tree, or logs an
+// error if cJSON failed to serialize it (e.g. allocation failure).
+static void print_json_line(cJSON *json, FILE *output_stream, const char *what) {
+    char *json_string = cJSON_PrintUnformatted(json);
+    if (json_string == NULL) {
+        log_error("Failed to serialize %s to JSON", what);
+        return;
+    }
+    fprintf(output_stream, "%s\n", json_string);
+    free(json_string);
+}
+
+// Returns true if the requested table (per pos_selector/id_selector) was found and printed.
+static bool parse_table_to_json_from_stream(FILE* input_stream, FILE* output_stream, unsigned int *tallyCount, int pos_selector, char *id_selector, bool compact_mode) {
     char defaultTableID[PSV_TABLE_ID_MAX];
     PsvTable *table = NULL;
+    bool found = false;
 
     while ((table = psv_parse_table(input_stream, getDefaultTableID(defaultTableID, PSV_TABLE_ID_MAX, *tallyCount + 1))) != NULL) {
 
         // Keep track of parsed tables position which is required for table positional selector to function correctly
         *tallyCount = *tallyCount + 1;
 
-        if ((pos_selector > 0) && (pos_selector != *tallyCount)) {
-            // Select By Table Position mode was enabled, check if table position was reached
-            psv_free_table(&table);
-            continue;
-        } else if ((id_selector != NULL) && (strcmp(table->id, id_selector) != 0)) {
-            // Select By String ID mode was enabled, check if table ID matches
+        if (!table_matches_selector(table, *tallyCount, pos_selector, id_selector)) {
             psv_free_table(&table);
             continue;
         }
 
         // Table Found, print it to output stream
         cJSON *table_json = compact_mode ? psv_json_create_table_rows(table) : psv_json_create_table_json(table);
-        char *json_string = cJSON_PrintUnformatted(table_json);
-        fprintf(output_stream, "%s\n", json_string);
-        free(json_string);
+        print_json_line(table_json, output_stream, "table");
         cJSON_Delete(table_json);
 
         // Release table memory
         psv_free_table(&table);
+
+        found = true;
 
         // Check if in single table search mode
         if ((pos_selector > 0) || (id_selector != NULL)) {
@@ -56,43 +76,39 @@ static void parse_table_to_json_from_stream(FILE* input_stream, FILE* output_str
 
     }
 
+    return found;
 }
 
-static void parse_singular_table_streaming_rows_to_json_from_stream(FILE* input_stream, FILE* output_stream, unsigned int *tallyCount, int pos_selector, char *id_selector, bool compact_mode) {
+// Returns true if the requested table (per pos_selector/id_selector) was found and streamed.
+static bool parse_singular_table_streaming_rows_to_json_from_stream(FILE* input_stream, FILE* output_stream, unsigned int *tallyCount, int pos_selector, char *id_selector, bool compact_mode) {
 
     if ((pos_selector == 0) && (id_selector == NULL)) {
         // Expecting to be in singular table search mode
-        return;
+        return false;
     }
 
     PsvTable *table = NULL;
     char defaultTableID[PSV_TABLE_ID_MAX];
+    bool found = false;
     while ((table = psv_parse_table_header(input_stream, getDefaultTableID(defaultTableID, PSV_TABLE_ID_MAX, *tallyCount + 1))) != NULL) {
 
         // Keep track of parsed tables position which is required for table positional selector to function correctly
         *tallyCount = *tallyCount + 1;
 
         // Check if we found the table we are looking for
-        if ((pos_selector > 0) && (pos_selector != *tallyCount)) {
-            // Select By Table Position mode was enabled, check if table position was reached
-            while (psv_parse_skip_table_row(input_stream, table)) {/* Skip Rows */};
-            psv_free_table(&table);
-            continue;
-        } else if ((id_selector != NULL) && (strcmp(table->id, id_selector) != 0)) {
-            // Select By String ID mode was enabled, check if table ID matches
+        if (!table_matches_selector(table, *tallyCount, pos_selector, id_selector)) {
             while (psv_parse_skip_table_row(input_stream, table)) {/* Skip Rows */};
             psv_free_table(&table);
             continue;
         }
 
         // Table found, start streaming out the rows
+        found = true;
         PsvDataRow data_row = NULL;
         while ((data_row = psv_parse_table_row(input_stream, table)) != NULL) {
             // Row Found, print it to output stream
             cJSON *table_json = psv_json_create_table_single_row(table, data_row);
-            char *json_string = cJSON_PrintUnformatted(table_json);
-            fprintf(output_stream, "%s\n", json_string);
-            free(json_string);
+            print_json_line(table_json, output_stream, "row");
             cJSON_Delete(table_json);
 
             // Release row memory
@@ -104,17 +120,18 @@ static void parse_singular_table_streaming_rows_to_json_from_stream(FILE* input_
         break;
     }
 
-    return;
+    return found;
 }
 
-static void parse_table_from_stream(FILE* input_stream, FILE* output_stream, unsigned int *tallyCount, int pos_selector, char *id_selector, bool compact_mode) {
+// Returns true if the requested single table (per pos_selector/id_selector) was found; unused otherwise.
+static bool parse_table_from_stream(FILE* input_stream, FILE* output_stream, unsigned int *tallyCount, int pos_selector, char *id_selector, bool compact_mode) {
     if (compact_mode && ((pos_selector > 0) || (id_selector != NULL))) {
         // When in compact row only mode and singular table mode, you don't need to wrap the rows with a json array
         // Also it gives us an opportunity to operate in streaming mode to process very very large PSV tables
-        parse_singular_table_streaming_rows_to_json_from_stream(input_stream, output_stream, tallyCount, pos_selector, id_selector, compact_mode);
+        return parse_singular_table_streaming_rows_to_json_from_stream(input_stream, output_stream, tallyCount, pos_selector, id_selector, compact_mode);
     } else {
         // This is normal table by table streaming. Minimum optimisation for this mode as we don't know the number of tables etc...
-        parse_table_to_json_from_stream(input_stream, output_stream, tallyCount, pos_selector, id_selector, compact_mode);
+        return parse_table_to_json_from_stream(input_stream, output_stream, tallyCount, pos_selector, id_selector, compact_mode);
     }
 }
 
@@ -241,18 +258,16 @@ int main(int argc, char* argv[]) {
                 exit(1);
             }
 
-            // No input files provided, read from stdin
-            parse_table_from_stream(input_file, output_stream, &tallyCount, pos_selector, id_selector, compact_mode);
-
-            // Table Found?
-            if (tallyCount > 0) {
-                // Check if in single table search mode
-                if ((pos_selector > 0) || (id_selector != NULL)) {
-                    break;
-                }
-            }
+            bool found = parse_table_from_stream(input_file, output_stream, &tallyCount, pos_selector, id_selector, compact_mode);
 
             fclose(input_file);
+
+            // In single table search mode, only stop scanning further files once the
+            // requested table has actually been found (not merely once any table has
+            // been seen, which would wrongly skip files after the first non-matching one).
+            if (found && ((pos_selector > 0) || (id_selector != NULL))) {
+                break;
+            }
         }
     } else {
         // No input files provided, read from stdin

@@ -10,6 +10,7 @@
  * (at your option) any later version.
  */
 
+#include <stdio.h>
 #include <string.h>
 #include <ctype.h>
 #include <stdbool.h>
@@ -20,9 +21,36 @@
 #include "log.h"
 #include "cbor_constants.h"
 
-#ifdef NDEBUG
-    #define assert(expression) ((void)0)
-#endif
+// Fatal-on-failure allocation wrappers. Unlike assert(), these remain active
+// under NDEBUG: this codebase has no OOM-recovery path, so a failed
+// allocation must never be allowed to silently continue with a NULL pointer.
+static void *checked_malloc(size_t size) {
+    void *ptr = malloc(size);
+    if (ptr == NULL) {
+        log_fatal("Out of memory (malloc %zu bytes failed)", size);
+        abort();
+    }
+    return ptr;
+}
+
+static void *checked_realloc(void *ptr, size_t size) {
+    void *new_ptr = realloc(ptr, size);
+    if (new_ptr == NULL) {
+        log_fatal("Out of memory (realloc %zu bytes failed)", size);
+        abort();
+    }
+    return new_ptr;
+}
+
+// Grows a dynamic array by doubling instead of reallocating one element at a
+// time, so appending `count` elements is amortized O(n) rather than O(n^2).
+static void grow_array(void **array_ptr, size_t *capacity, int count, size_t elem_size) {
+    if ((size_t)count < *capacity)
+        return;
+    size_t new_capacity = (*capacity == 0) ? 8 : (*capacity * 2);
+    *array_ptr = checked_realloc(*array_ptr, new_capacity * elem_size);
+    *capacity = new_capacity;
+}
 
 
 typedef struct {
@@ -130,7 +158,7 @@ static char* generateJSONKey(const char* header, char* jsonKeyBuffer, size_t buf
             c = '_';
 
         // Ensure only one underscore between words and that we don't start with underscore
-        if (c == '_' && ((writePtr == NULL || writePtr[-1] == '_') || (writePtr == jsonKeyBuffer)))
+        if (c == '_' && (writePtr == jsonKeyBuffer || writePtr[-1] == '_'))
             continue;
 
         *writePtr++ = c;
@@ -138,7 +166,7 @@ static char* generateJSONKey(const char* header, char* jsonKeyBuffer, size_t buf
     }
 
     // Remove trailing underscore, if any
-    if (writePtr > 0 && *(writePtr - 1) == '_') {
+    if (writePtr > jsonKeyBuffer && *(writePtr - 1) == '_') {
         // Trailing _ found, end the string at the _
         *(writePtr - 1) = '\0';
     } else {
@@ -224,6 +252,8 @@ static char *tokenize_escaped_delim(char *str, char delim, char **tokenization_s
  *                                 currently present in the data_annotation_array.
  *                                 This variable will be updated to reflect the total number
  *                                 of annotations after this function executes.
+ * @param data_annotation_tags_capacity A pointer to the current allocated capacity (in elements)
+ *                                      of data_annotation_array, used to amortize growth.
  *
  * @remarks This function scans through the header buffer to find data annotation tags,
  *          enclosed within square brackets ([]). It ignores markdown links in the format
@@ -232,7 +262,7 @@ static char *tokenize_escaped_delim(char *str, char delim, char **tokenization_s
  * @note The caller is responsible for freeing the memory allocated for the raw field of each
  *       PsvDataAnnotationField struct and for the entire data_annotation_array when it's no longer needed.
  */
-static void capture_data_annotations(const char *header_buffer, PsvDataAnnotationField **data_annotation_array, size_t *num_data_annotation_tags) {
+static void capture_data_annotations(const char *header_buffer, PsvDataAnnotationField **data_annotation_array, size_t *num_data_annotation_tags, size_t *data_annotation_tags_capacity) {
     const char *token_start = header_buffer;
     const char *token_end = header_buffer;
 
@@ -263,11 +293,10 @@ static void capture_data_annotations(const char *header_buffer, PsvDataAnnotatio
             continue;
 
         // Resize Annotation Field Array
-        *data_annotation_array = (PsvDataAnnotationField*) realloc(*data_annotation_array, (*num_data_annotation_tags + 1) * sizeof(PsvDataAnnotationField));
-        assert(*data_annotation_array != NULL);
+        grow_array((void **) data_annotation_array, data_annotation_tags_capacity, (int) *num_data_annotation_tags, sizeof(PsvDataAnnotationField));
 
         // Add Annotation Field String To Array
-        (*data_annotation_array)[*num_data_annotation_tags].raw = malloc((tag_length + 1) * sizeof(char));
+        (*data_annotation_array)[*num_data_annotation_tags].raw = checked_malloc((tag_length + 1) * sizeof(char));
         memmove((*data_annotation_array)[*num_data_annotation_tags].raw, token_start, tag_length);
         (*data_annotation_array)[*num_data_annotation_tags].raw[tag_length] = '\0';
         (*data_annotation_array)[*num_data_annotation_tags].type = PSV_DATA_ANNOTATION_UNKNOWN;
@@ -498,7 +527,7 @@ void psv_free_table(PsvTable **tablePtr) {
 PsvTable * psv_parse_table_header(FILE *input, char *defaultTableID) {
 
     // Allocate memory for the table structure
-    PsvTable *table = malloc(sizeof(PsvTable));
+    PsvTable *table = checked_malloc(sizeof(PsvTable));
     *table = (PsvTable){0};
 
     // Variables for reading lines from input stream
@@ -559,8 +588,7 @@ PsvTable * psv_parse_table_header(FILE *input, char *defaultTableID) {
                     const char * full_header_buffer = trim_whitespace(token);
                     const size_t full_header_buffer_size = strlen(full_header_buffer) + 1;
 
-                    table->header_metadata = realloc(table->header_metadata, (table->num_headers + 1) * sizeof(PsvHeaderMetadataField));
-                    assert(table->header_metadata != NULL);
+                    grow_array((void **) &table->header_metadata, &table->header_metadata_capacity, table->num_headers, sizeof(PsvHeaderMetadataField));
 
                     table->header_metadata[table->num_headers] = (PsvHeaderMetadataField){0};
 
@@ -568,8 +596,7 @@ PsvTable * psv_parse_table_header(FILE *input, char *defaultTableID) {
                     *header_metadata = (PsvHeaderMetadataField){0};
 
                     // Raw Headers
-                    header_metadata->raw_header = malloc(full_header_buffer_size * sizeof(char));
-                    assert(header_metadata->raw_header != NULL);
+                    header_metadata->raw_header = checked_malloc(full_header_buffer_size * sizeof(char));
                     memcpy(header_metadata->raw_header, full_header_buffer, full_header_buffer_size);
 
                     // Json Keys
@@ -580,7 +607,7 @@ PsvTable * psv_parse_table_header(FILE *input, char *defaultTableID) {
                     }
 
                     // Data Annotations
-                    capture_data_annotations(full_header_buffer, &header_metadata->data_annotation_tags, &header_metadata->data_annotation_tag_size);
+                    capture_data_annotations(full_header_buffer, &header_metadata->data_annotation_tags, &header_metadata->data_annotation_tag_size, &header_metadata->data_annotation_tags_capacity);
                     match_data_annotation_types(header_metadata->data_annotation_tags, header_metadata->data_annotation_tag_size);
 
                     table->num_headers++;
@@ -603,7 +630,7 @@ PsvTable * psv_parse_table_header(FILE *input, char *defaultTableID) {
                 if (table->num_headers > 0) {
                     table->parsing_state = PSV_TABLE_PARSING_POTENTIAL_HEADER;
                     if (table->id[0] == '\0') {
-                        strcpy(table->id, defaultTableID);
+                        snprintf(table->id, PSV_TABLE_ID_MAX, "%s", defaultTableID);
                     }
                 } else {
                     psv_clear_table(table);
@@ -620,19 +647,13 @@ PsvTable * psv_parse_table_header(FILE *input, char *defaultTableID) {
         case PSV_TABLE_PARSING_POTENTIAL_HEADER:
             // Check if actual header by checking if there is enough '|---|'
             if (line[0] == '|') {
-                // Trim '|' on right hand side
-                for (int i = read - 1; i > 0; i--) {
-                    if (line[i] == '|') {
-                        line[i] = '\0';
-                        break;
-                    }
-                }
+                char *trimmed_psv_row = trim_md_table_row(line, read);
 
                 // Split and check header separators
                 char *tokenization_state = NULL;
                 int num_header_separators = 0;
                 char *token;
-                while ((token = tokenize_escaped_delim(line + 1, '|', &tokenization_state)) != NULL) {
+                while ((token = tokenize_escaped_delim(trimmed_psv_row, '|', &tokenization_state)) != NULL) {
                     if (strstr(token, "---")) {
                         num_header_separators++;
                     }
@@ -707,16 +728,10 @@ PsvDataRow psv_parse_table_row(FILE *input, PsvTable *table) {
     // Read a line from the input stream
     if ((read = getline(&line, &len, input)) != -1) {
         if (line[0] == '|') {
-            // Trim '|' on the right-hand side
-            for (int i = read - 1; i > 0; i--) {
-                if (line[i] == '|') {
-                    line[i] = '\0';
-                    break;
-                }
-            }
+            char *trimmed_psv_row = trim_md_table_row(line, read);
 
             // Allocate memory for the data row and initialize with NULL
-            data_row = malloc(table->num_headers * sizeof(char *));
+            data_row = checked_malloc(table->num_headers * sizeof(char *));
             for (int i = 0 ; i < table->num_headers ; i++) {
                 data_row[i] = NULL;
             }
@@ -724,14 +739,14 @@ PsvDataRow psv_parse_table_row(FILE *input, PsvTable *table) {
             // Split and record each cell
             char *tokenization_state = NULL;
             for (int i = 0 ; i < table->num_headers ; i++) {
-                char *token = tokenize_escaped_delim(line + 1, '|', &tokenization_state);
+                char *token = tokenize_escaped_delim(trimmed_psv_row, '|', &tokenization_state);
                 token = trim_whitespace(token);
                 if ((token == NULL) || (*token == '\0')) {
                     continue;;
                 }
 
                 // Allocate memory for each data cell and copy the trimmed token
-                data_row[i] = malloc((strlen(token) + 1) * sizeof(char));
+                data_row[i] = checked_malloc((strlen(token) + 1) * sizeof(char));
                 strcpy(data_row[i], token);
             }
         } else {
@@ -829,8 +844,8 @@ PsvTable *psv_parse_table(FILE *input, char *defaultTableID) {
 
     // Parse each data row of the table until the end of the table is reached
     while ((data_row = psv_parse_table_row(input, table)) != NULL) {
-        // Reallocate memory for data rows and store the parsed row
-        table->data_rows = realloc(table->data_rows, (table->num_data_rows + 1) * sizeof(char **));
+        // Grow the data rows array (amortized) and store the parsed row
+        grow_array((void **) &table->data_rows, &table->data_rows_capacity, table->num_data_rows, sizeof(PsvDataRow));
         table->data_rows[table->num_data_rows] = data_row;
         table->num_data_rows++;
     }

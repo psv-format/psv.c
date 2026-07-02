@@ -74,6 +74,7 @@ typedef struct {
     // decoded as a `[cbor]` payload. Keeping with general english conventions all tags
     // are interpreted from left to right conventions.
     size_t data_annotation_tag_size;
+    size_t data_annotation_tags_capacity;
     PsvDataAnnotationField *data_annotation_tags;
 
     // TODO: Later on we may want to also capture the consistent attribute syntax here as well
@@ -92,9 +93,11 @@ typedef struct {
     char id[PSV_TABLE_ID_MAX];
 
     int num_headers;
+    size_t header_metadata_capacity;
     PsvHeaderMetadataField *header_metadata;
 
     int num_data_rows;
+    size_t data_rows_capacity;
     PsvDataRow *data_rows;
 } PsvTable;
 
